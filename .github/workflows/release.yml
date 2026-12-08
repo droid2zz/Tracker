@@ -13,7 +13,42 @@ on:
         type: string
 
 jobs:
+  prepare-release:
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.release.outputs.release_id }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - name: Find or create draft release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          RELEASE_ID=$(gh api --paginate "repos/${REPO}/releases" \
+            | jq -sr --arg tag "$TAG_NAME" '[.[][] | select(.tag_name == $tag)][0].id // empty')
+
+          if [ -z "$RELEASE_ID" ]; then
+            RELEASE_ID=$(gh api -X POST "repos/${REPO}/releases" \
+              -f tag_name="$TAG_NAME" \
+              -f target_commitish="$COMMIT_SHA" \
+              -f name="Tracker ${TAG_NAME}" \
+              -f body="Native macOS (.dmg) and Windows (.msi / .exe) builds of Tracker." \
+              -F draft=true \
+              -F prerelease=false \
+              --jq '.id')
+          fi
+
+          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+
   publish-tauri:
+    needs: prepare-release
     permissions:
       contents: write
     strategy:
@@ -26,15 +61,15 @@ jobs:
             args: ''
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: 22
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 10
 
@@ -45,24 +80,24 @@ jobs:
 
       - name: Configure privacy path remapping
         shell: bash
+        env:
+          WORKSPACE_DIR: ${{ github.workspace }}
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then
-            echo "RUSTFLAGS=--remap-path-prefix=${{ github.workspace }}=/workspace --remap-path-prefix=${USERPROFILE}=/home" >> "$GITHUB_ENV"
+            printf 'RUSTFLAGS=--remap-path-prefix=%s=/workspace --remap-path-prefix=%s=/home\n' "$WORKSPACE_DIR" "$USERPROFILE" >> "$GITHUB_ENV"
           else
-            echo "RUSTFLAGS=--remap-path-prefix=${{ github.workspace }}=/workspace --remap-path-prefix=${HOME}=/home" >> "$GITHUB_ENV"
+            printf 'RUSTFLAGS=--remap-path-prefix=%s=/workspace --remap-path-prefix=%s=/home\n' "$WORKSPACE_DIR" "$HOME" >> "$GITHUB_ENV"
           fi
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Build Tauri bundle
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ github.event.inputs.tag || github.ref_name }}
-          releaseName: 'Tracker ${{ github.event.inputs.tag || github.ref_name }}'
-          releaseBody: 'Native macOS (.dmg) and Windows (.msi / .exe) builds of Tracker.'
-          releaseDraft: true
-          prerelease: false
+          releaseId: ${{ needs.prepare-release.outputs.release_id }}
+          uploadUpdaterJson: false
+          retryAttempts: 2
           args: ${{ matrix.args }}
